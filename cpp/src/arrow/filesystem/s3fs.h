@@ -205,6 +205,13 @@ struct ARROW_S3_EXPORT S3Options {
   /// This should be the 32-byte AES-256 key, unencoded.
   std::string sse_customer_key;
 
+  /// Whether to accept the charges for requests to Requester Pays buckets.
+  ///
+  /// If true, the "x-amz-request-payer: requester" header is sent with object
+  /// and listing requests, and the requester is billed for them. Bucket-level
+  /// requests (HeadBucket, CreateBucket, DeleteBucket) do not support it.
+  bool requester_pays = false;
+
   /// Optional path to a single PEM file holding all TLS CA certificates
   ///
   /// If empty, global filesystem options will be used (see FileSystemGlobalOptions);

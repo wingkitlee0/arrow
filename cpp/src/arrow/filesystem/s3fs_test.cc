@@ -90,6 +90,7 @@ using ::arrow::fs::internal::CalculateSSECustomerKeyMD5;
 using ::arrow::fs::internal::ConnectRetryStrategy;
 using ::arrow::fs::internal::ErrorToStatus;
 using ::arrow::fs::internal::OutcomeToStatus;
+using ::arrow::fs::internal::SetRequestPayer;
 using ::arrow::fs::internal::ToAwsString;
 
 // Use "short" retry parameters to make tests faster
@@ -297,6 +298,14 @@ TEST_F(InternalsTest, CalculateSSECustomerKeyMD5) {
   ASSERT_EQ(md5, "97FTa6lj0hE7lshKdBy61g==");  // valid case
 }
 
+TEST_F(InternalsTest, SetRequestPayer) {
+  Aws::S3::Model::GetObjectRequest req;
+  SetRequestPayer(&req, false);
+  ASSERT_EQ(req.GetHeaders().count("x-amz-request-payer"), 0);
+  SetRequestPayer(&req, true);
+  ASSERT_EQ(req.GetHeaders().at("x-amz-request-payer"), "requester");
+}
+
 ////////////////////////////////////////////////////////////////////////////
 // S3Options tests
 
@@ -311,6 +320,7 @@ TEST_F(S3OptionsTest, FromUri) {
   ASSERT_EQ(options.scheme, "https");
   ASSERT_EQ(options.endpoint_override, "");
   ASSERT_EQ(options.smart_defaults, "standard");
+  ASSERT_FALSE(options.requester_pays);
   ASSERT_EQ(path, "");
 
   ASSERT_OK_AND_ASSIGN(options, S3Options::FromUri("s3:", &path));
@@ -339,6 +349,9 @@ TEST_F(S3OptionsTest, FromUri) {
                    "s3://?allow_bucket_creation=true&smart_defaults=legacy", &path));
   ASSERT_TRUE(options.allow_bucket_creation);
   ASSERT_EQ(options.smart_defaults, "legacy");
+
+  ASSERT_OK_AND_ASSIGN(options, S3Options::FromUri("s3://?requester_pays=true", &path));
+  ASSERT_TRUE(options.requester_pays);
 
   // Region resolution with a well-known bucket
   ASSERT_OK_AND_ASSIGN(
@@ -1357,6 +1370,33 @@ TEST_F(TestS3FS, CopyFile) {
   ASSERT_RAISES(IOError, fs_->CopyFile("nonexistent-bucket/somefile", "bucket/newfile2"));
   ASSERT_RAISES(IOError, fs_->CopyFile("bucket/somefile", "nonexistent-bucket/newfile2"));
   AssertFileInfo(fs_.get(), "bucket/newfile2", FileType::NotFound);
+}
+
+TEST_F(TestS3FS, RequesterPays) {
+  // Minio does not enforce Requester Pays: this checks that every operation
+  // still succeeds when the header is sent.
+  options_.requester_pays = true;
+  for (const auto& allow_delayed_open : {false, true}) {
+    ARROW_SCOPED_TRACE("allow_delayed_open = ", allow_delayed_open);
+    options_.allow_delayed_open = allow_delayed_open;
+    MakeFileSystem();
+    ASSERT_OK_AND_ASSIGN(auto stream, fs_->OpenOutputStream("bucket/newdir/newfile"));
+    ASSERT_OK(stream->Write("some"));
+    ASSERT_OK(stream->Close());
+    ASSERT_OK_AND_ASSIGN(auto file, fs_->OpenInputFile("bucket/newdir/newfile"));
+    ASSERT_OK_AND_ASSIGN(auto buf, file->Read(5));
+    AssertBufferEqual(*buf, "some");
+    AssertFileInfo(fs_.get(), "bucket/newdir", FileType::Directory);
+    ASSERT_OK(fs_->CopyFile("bucket/newdir/newfile", "bucket/newdir/copied"));
+    FileSelector select;
+    select.base_dir = "bucket/newdir";
+    ASSERT_OK_AND_ASSIGN(auto infos, fs_->GetFileInfo(select));
+    ASSERT_EQ(infos.size(), 2);
+    ASSERT_OK(fs_->DeleteFile("bucket/newdir/copied"));
+    ASSERT_OK(fs_->CreateDir("bucket/emptydir"));
+    ASSERT_OK(fs_->DeleteDirContents("bucket/newdir"));
+    ASSERT_OK(RestoreTestBucket());
+  }
 }
 
 TEST_F(TestS3FS, Move) {

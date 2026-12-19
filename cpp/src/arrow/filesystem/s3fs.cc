@@ -141,6 +141,7 @@ using internal::IsNotFound;
 using internal::OutcomeToResult;
 using internal::OutcomeToStatus;
 using internal::S3Backend;
+using internal::SetRequestPayer;
 using internal::SetSSECustomerKey;
 using internal::ToAwsString;
 using internal::ToURLEncodedAwsString;
@@ -459,6 +460,9 @@ Result<S3Options> S3Options::FromUriAndOptions(const ::arrow::util::Uri& uri,
                             ::arrow::internal::ParseBoolean(kv.second));
     } else if (kv.first == "smart_defaults") {
       s3_options.smart_defaults = kv.second;
+    } else if (kv.first == "requester_pays") {
+      ARROW_ASSIGN_OR_RAISE(s3_options.requester_pays,
+                            ::arrow::internal::ParseBoolean(kv.second));
     } else {
       return Status::Invalid("Unexpected query parameter in S3 URI: '", kv.first, "'");
     }
@@ -508,7 +512,8 @@ bool S3Options::Equals(const S3Options& other) const {
           tls_ca_file_path == other.tls_ca_file_path &&
           tls_ca_dir_path == other.tls_ca_dir_path &&
           tls_verify_certificates == other.tls_verify_certificates &&
-          sse_customer_key == other.sse_customer_key && default_metadata_equals &&
+          sse_customer_key == other.sse_customer_key &&
+          requester_pays == other.requester_pays && default_metadata_equals &&
           GetAccessKey() == other.GetAccessKey() &&
           GetSecretKey() == other.GetSecretKey() &&
           GetSessionToken() == other.GetSessionToken());
@@ -1412,12 +1417,13 @@ Aws::IOStreamFactory AwsWriteableStreamFactory(void* data, int64_t nbytes) {
 Result<S3Model::GetObjectResult> GetObjectRange(Aws::S3::S3Client* client,
                                                 const S3Path& path,
                                                 const std::string& sse_customer_key,
-                                                int64_t start, int64_t length,
-                                                void* out) {
+                                                bool requester_pays, int64_t start,
+                                                int64_t length, void* out) {
   S3Model::GetObjectRequest req;
   req.SetBucket(ToAwsString(path.bucket));
   req.SetKey(ToAwsString(path.key));
   RETURN_NOT_OK(SetSSECustomerKey(&req, sse_customer_key));
+  SetRequestPayer(&req, requester_pays);
   req.SetRange(ToAwsString(FormatRange(start, length)));
   req.SetResponseStreamFactory(AwsWriteableStreamFactory(out, length));
   return OutcomeToResult("GetObject", client->GetObject(req));
@@ -1558,12 +1564,13 @@ class ObjectInputFile final : public io::RandomAccessFile {
  public:
   ObjectInputFile(std::shared_ptr<S3ClientHolder> holder, const io::IOContext& io_context,
                   const S3Path& path, int64_t size = kNoSize,
-                  const std::string& sse_customer_key = "")
+                  const std::string& sse_customer_key = "", bool requester_pays = false)
       : holder_(std::move(holder)),
         io_context_(io_context),
         path_(path),
         content_length_(size),
-        sse_customer_key_(sse_customer_key) {}
+        sse_customer_key_(sse_customer_key),
+        requester_pays_(requester_pays) {}
 
   Status Init() {
     // Issue a HEAD Object to get the content-length and ensure any
@@ -1577,6 +1584,7 @@ class ObjectInputFile final : public io::RandomAccessFile {
     req.SetBucket(ToAwsString(path_.bucket));
     req.SetKey(ToAwsString(path_.key));
     RETURN_NOT_OK(SetSSECustomerKey(&req, sse_customer_key_));
+    SetRequestPayer(&req, requester_pays_);
 
     ARROW_ASSIGN_OR_RAISE(auto client_lock, holder_->Lock());
     auto outcome = client_lock.Move()->HeadObject(req);
@@ -1663,7 +1671,7 @@ class ObjectInputFile final : public io::RandomAccessFile {
     ARROW_ASSIGN_OR_RAISE(auto client_lock, holder_->Lock());
     ARROW_ASSIGN_OR_RAISE(S3Model::GetObjectResult result,
                           GetObjectRange(client_lock.get(), path_, sse_customer_key_,
-                                         position, nbytes, out));
+                                         requester_pays_, position, nbytes, out));
 
     auto& stream = result.GetBody();
     stream.ignore(nbytes);
@@ -1711,6 +1719,7 @@ class ObjectInputFile final : public io::RandomAccessFile {
   int64_t content_length_ = kNoSize;
   std::shared_ptr<const KeyValueMetadata> metadata_;
   std::string sse_customer_key_;
+  bool requester_pays_;
 };
 
 // Upload size per part. While AWS and Minio support different sizes for each
@@ -1748,7 +1757,8 @@ class ObjectOutputStream final : public io::OutputStream {
         default_metadata_(options.default_metadata),
         background_writes_(options.background_writes),
         allow_delayed_open_(options.allow_delayed_open),
-        sse_customer_key_(options.sse_customer_key) {}
+        sse_customer_key_(options.sse_customer_key),
+        requester_pays_(options.requester_pays) {}
 
   ~ObjectOutputStream() override {
     // For compliance with the rest of the IO stack, Close rather than Abort,
@@ -1797,6 +1807,7 @@ class ObjectOutputStream final : public io::OutputStream {
     req.SetBucket(ToAwsString(path_.bucket));
     req.SetKey(ToAwsString(path_.key));
     RETURN_NOT_OK(SetSSECustomerKey(&req, sse_customer_key_));
+    SetRequestPayer(&req, requester_pays_);
     RETURN_NOT_OK(SetMetadataInRequest(&req));
 
     auto outcome = client_lock.Move()->CreateMultipartUpload(req);
@@ -1836,6 +1847,7 @@ class ObjectOutputStream final : public io::OutputStream {
       req.SetBucket(ToAwsString(path_.bucket));
       req.SetKey(ToAwsString(path_.key));
       req.SetUploadId(multipart_upload_id_);
+      SetRequestPayer(&req, requester_pays_);
 
       auto outcome = client_lock.Move()->AbortMultipartUpload(req);
       if (!outcome.IsSuccess()) {
@@ -1901,6 +1913,7 @@ class ObjectOutputStream final : public io::OutputStream {
     req.SetUploadId(multipart_upload_id_);
     req.SetMultipartUpload(std::move(completed_upload));
     RETURN_NOT_OK(SetSSECustomerKey(&req, sse_customer_key_));
+    SetRequestPayer(&req, requester_pays_);
 
     auto outcome =
         client_lock.Move()->CompleteMultipartUploadWithErrorFixup(std::move(req));
@@ -2088,6 +2101,7 @@ class ObjectOutputStream final : public io::OutputStream {
     req.SetKey(ToAwsString(path_.key));
     req.SetContentLength(nbytes);
     RETURN_NOT_OK(SetSSECustomerKey(&req, sse_customer_key_));
+    SetRequestPayer(&req, requester_pays_);
 
     if (!background_writes_) {
       // GH-45304: avoid setting a body stream if length is 0.
@@ -2309,6 +2323,7 @@ class ObjectOutputStream final : public io::OutputStream {
   };
   std::shared_ptr<UploadState> upload_state_;
   std::string sse_customer_key_;
+  bool requester_pays_;
 };
 
 // This function assumes info->path() is already set
@@ -2454,6 +2469,7 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
     req.SetBucket(ToAwsString(bucket));
     req.SetKey(ToAwsString(key));
     req.SetContentType(kAwsDirectoryContentType);
+    SetRequestPayer(&req, options().requester_pays);
     return OutcomeToStatus(
         std::forward_as_tuple("When creating key '", key, "' in bucket '", bucket, "': "),
         "PutObject", client_lock.Move()->PutObject(req));
@@ -2465,6 +2481,7 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
     S3Model::DeleteObjectRequest req;
     req.SetBucket(ToAwsString(bucket));
     req.SetKey(ToAwsString(key));
+    SetRequestPayer(&req, options().requester_pays);
     return OutcomeToStatus(
         std::forward_as_tuple("When delete key '", key, "' in bucket '", bucket, "': "),
         "DeleteObject", client_lock.Move()->DeleteObject(req));
@@ -2488,6 +2505,7 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
       req.SetCopySourceSSECustomerAlgorithm(sse_headers.sse_customer_algorithm);
     }
     req.SetCopySource(src_path.ToAwsString());
+    SetRequestPayer(&req, options().requester_pays);
     return OutcomeToStatus(
         std::forward_as_tuple("When copying key '", src_path.key, "' in bucket '",
                               src_path.bucket, "' to key '", dest_path.key,
@@ -2525,6 +2543,7 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
     } else {
       req.SetKey(ToAwsString(key));
     }
+    SetRequestPayer(&req, options().requester_pays);
 
     auto outcome = client_lock.Move()->HeadObject(req);
     if (outcome.IsSuccess()) {
@@ -2557,6 +2576,7 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
     req.SetPrefix(ToAwsString(path.key) + kSep);
     req.SetDelimiter(Aws::String() + kSep);
     req.SetMaxKeys(1);
+    SetRequestPayer(&req, options().requester_pays);
     auto outcome = client_lock.Move()->ListObjectsV2(req);
     if (outcome.IsSuccess()) {
       const S3Model::ListObjectsV2Result& r = outcome.GetResult();
@@ -2604,7 +2624,7 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
     FileListerState(PushGenerator<std::vector<FileInfo>>::Producer files_queue,
                     FileSelector select, const std::string& bucket,
                     const std::string& key, bool include_implicit_dirs,
-                    io::IOContext io_context, S3ClientHolder* holder)
+                    bool requester_pays, io::IOContext io_context, S3ClientHolder* holder)
         : files_queue(std::move(files_queue)),
           allow_not_found(select.allow_not_found),
           max_recursion(select.max_recursion),
@@ -2613,6 +2633,7 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
           holder(holder) {
       req.SetBucket(bucket);
       req.SetMaxKeys(kListObjectsMaxKeys);
+      SetRequestPayer(&req, requester_pays);
       if (!key.empty()) {
         req.SetPrefix(key + kSep);
       }
@@ -2836,9 +2857,9 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
     // schedule a new task for the next batch.  All of these tasks share the same
     // FileListerState object but none of these tasks run in parallel so there is
     // no need to worry about mutexes
-    auto state = std::make_shared<FileListerState>(sink, select, bucket, key,
-                                                   include_implicit_dirs, io_context_,
-                                                   this->holder_.get());
+    auto state = std::make_shared<FileListerState>(
+        sink, select, bucket, key, include_implicit_dirs, options().requester_pays,
+        io_context_, this->holder_.get());
 
     // Create the first file lister task (it may spawn more)
     auto file_lister_task = std::make_unique<FileListerTask>(state, scheduler);
@@ -2917,6 +2938,7 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
       }
       req.SetBucket(ToAwsString(bucket));
       req.SetDelete(std::move(del));
+      SetRequestPayer(&req, options().requester_pays);
       ARROW_ASSIGN_OR_RAISE(
           auto fut,
           SubmitIO(io_context_,
@@ -2948,6 +2970,7 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
           S3Model::HeadObjectRequest req;
           req.SetBucket(ToAwsString(bucket));
           req.SetKey(ToAwsString(key));
+          SetRequestPayer(&req, self->options().requester_pays);
 
           ARROW_ASSIGN_OR_RAISE(auto client_lock, self->holder_->Lock());
           auto outcome = client_lock.Move()->HeadObject(req);
@@ -3129,7 +3152,8 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
     RETURN_NOT_OK(CheckS3Initialized());
 
     auto ptr = std::make_shared<ObjectInputFile>(holder_, fs->io_context(), path, kNoSize,
-                                                 fs->options().sse_customer_key);
+                                                 fs->options().sse_customer_key,
+                                                 fs->options().requester_pays);
     RETURN_NOT_OK(ptr->Init());
     return ptr;
   }
@@ -3150,7 +3174,8 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
     RETURN_NOT_OK(CheckS3Initialized());
 
     auto ptr = std::make_shared<ObjectInputFile>(
-        holder_, fs->io_context(), path, info.size(), fs->options().sse_customer_key);
+        holder_, fs->io_context(), path, info.size(), fs->options().sse_customer_key,
+        fs->options().requester_pays);
     RETURN_NOT_OK(ptr->Init());
     return ptr;
   }
@@ -3260,6 +3285,7 @@ Result<FileInfo> S3FileSystem::GetFileInfo(const std::string& s) {
     S3Model::HeadObjectRequest req;
     req.SetBucket(ToAwsString(path.bucket));
     req.SetKey(ToAwsString(path.key));
+    SetRequestPayer(&req, impl_->options().requester_pays);
 
     auto outcome = client_lock.Move()->HeadObject(req);
     if (outcome.IsSuccess()) {
@@ -3459,6 +3485,7 @@ Status S3FileSystem::DeleteFile(const std::string& s) {
   S3Model::HeadObjectRequest req;
   req.SetBucket(ToAwsString(path.bucket));
   req.SetKey(ToAwsString(path.key));
+  SetRequestPayer(&req, impl_->options().requester_pays);
 
   auto outcome = client_lock.Move()->HeadObject(req);
   if (!outcome.IsSuccess()) {

@@ -31,6 +31,7 @@
 #include <aws/core/utils/DateTime.h>
 #include <aws/core/utils/HashingUtils.h>
 #include <aws/core/utils/StringUtils.h>
+#include <aws/s3/model/RequestPayer.h>
 
 #include "arrow/filesystem/filesystem.h"
 #include "arrow/filesystem/s3fs.h"
@@ -349,6 +350,13 @@ Status SetSSECustomerKey(S3RequestType* request, const std::string& sse_customer
   request->SetSSECustomerKeyMD5(headers.sse_customer_key_md5);
   request->SetSSECustomerAlgorithm(headers.sse_customer_algorithm);
   return Status::OK();
+}
+
+template <typename S3RequestType>
+void SetRequestPayer(S3RequestType* request, bool requester_pays) {
+  if (requester_pays) {
+    request->SetRequestPayer(Aws::S3::Model::RequestPayer::requester);
+  }
 }
 
 }  // namespace internal
